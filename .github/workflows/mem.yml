@@ -37,16 +37,18 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install requests playwright
+          playwright install --with-deps chromium
+
       - name: Cache Playwright browsers
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-linux-1
-
-      - name: Install dependencies
-        run: |
-          pip install requests playwright
-          playwright install --with-deps chromium
 
       - name: Ensure Git LFS tracks *.zip
         run: |
@@ -59,33 +61,37 @@ jobs:
                 commit -m "chore: track *.zip with Git LFS"
           fi
 
-      - name: Scrape tag (headless scroll) and build archive
+      - name: Scrape, download, crop and build archive
         env:
           TAG_NAME: ${{ github.event.inputs.tag || 'trap' }}
           MAX_IMAGES: ${{ github.event.inputs.max_images || '500' }}
           OUTPUT_ZIP: ifunny_tag_images.zip
           TEMP_DIR: temp_images
           MAX_SCROLLS: '200'
+          CROP_PERCENT: '1'
         run: |
           cat > scrape.py <<'PY'
-          import os, re, sys, time, shutil, zipfile
+          import os, re, sys, time, shutil, zipfile, subprocess
           import requests
           from playwright.sync_api import sync_playwright
 
-          TAG         = os.environ.get('TAG_NAME', 'trap')
-          MAX_IMAGES  = int(os.environ.get('MAX_IMAGES', '500'))
-          OUTPUT_ZIP  = os.environ.get('OUTPUT_ZIP', 'ifunny_tag_images.zip')
-          TEMP_DIR    = os.environ.get('TEMP_DIR', 'temp_images')
+          TAG = os.environ.get('TAG_NAME', 'trap')
+          MAX_IMAGES = int(os.environ.get('MAX_IMAGES', '500'))
+          OUTPUT_ZIP = os.environ.get('OUTPUT_ZIP', 'ifunny_tag_images.zip')
+          TEMP_DIR = os.environ.get('TEMP_DIR', 'temp_images')
           MAX_SCROLLS = int(os.environ.get('MAX_SCROLLS', '200'))
+          CROP_PERCENT = float(os.environ.get('CROP_PERCENT', '2'))
           STALL_LIMIT = 6
 
-          UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
+          UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                'AppleWebKit/537.36 (KHTML, like Gecko) '
+                'Chrome/120.0.0.0 Safari/537.36')
 
-          # images only; add |mp4 inside the group to also grab videos
           MEDIA_RE = re.compile(
-              r'https://img\.getfn\.io/(?:images|videos)/[a-f0-9]+_\d+\.(?:jpg|jpeg|png|webp)',
-              re.IGNORECASE)
+              r'https://img\.getfn\.io/(?:images|videos)/'
+              r'[a-f0-9]+_\d+\.(?:jpg|jpeg|png|webp)',
+              re.IGNORECASE
+          )
 
           COLLECT_JS = """
           () => {
@@ -93,7 +99,8 @@ jobs:
             for (const el of document.querySelectorAll('img, video')) {
               for (const attr of ['data-src', 'src']) {
                 const v = el.getAttribute(attr);
-                if (v && v.startsWith('https://img.getfn.io/')) out.push(v);
+                if (v && v.startsWith('https://img.getfn.io/'))
+                  out.push(v);
               }
             }
             return out;
@@ -110,16 +117,74 @@ jobs:
                   added += 1
               return added
 
+          def crop_image(dest):
+              """
+              Remove CROP_PERCENT from the bottom using FFmpeg.
+              Keep the original image format.
+              """
+              ext = os.path.splitext(dest)[1]
+              tmp = dest + '.cropped' + ext
+
+              crop_height = f'ih*(1-{CROP_PERCENT}/100)'
+
+              try:
+                  subprocess.run(
+                      [
+                          'ffmpeg',
+                          '-hide_banner',
+                          '-loglevel', 'error',
+                          '-y',
+                          '-i', dest,
+                          '-vf', f'crop=iw:{crop_height}:0:0',
+                          '-frames:v', '1',
+                          tmp
+                      ],
+                      check=True,
+                      timeout=60
+                  )
+
+                  if os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+                      os.replace(tmp, dest)
+                      print(
+                          '    cropped: %s (bottom %s%%)' %
+                          (os.path.basename(dest), CROP_PERCENT)
+                      )
+                      return True
+
+              except Exception as e:
+                  print('    crop failed: %s' % e)
+
+              if os.path.exists(tmp):
+                  os.remove(tmp)
+
+              print('    keeping original image')
+              return False
+
           def download(url, dest, attempts=3):
-              headers = {'User-Agent': UA, 'Referer': 'https://ifunny.co/'}
+              headers = {
+                  'User-Agent': UA,
+                  'Referer': 'https://ifunny.co/'
+              }
+
               for n in range(1, attempts + 1):
                   try:
-                      with requests.get(url, headers=headers, stream=True, timeout=30) as r:
+                      with requests.get(
+                          url,
+                          headers=headers,
+                          stream=True,
+                          timeout=30
+                      ) as r:
                           r.raise_for_status()
+
                           with open(dest, 'wb') as f:
                               for chunk in r.iter_content(16384):
                                   f.write(chunk)
+
+                      # Remove the iFunny footer after downloading.
+                      crop_image(dest)
+
                       return True
+
                   except Exception as e:
                       if n == attempts:
                           print('    give up: %s' % e)
@@ -131,74 +196,130 @@ jobs:
               seen, ordered, stall = set(), [], 0
 
               with sync_playwright() as p:
-                  browser = p.chromium.launch(args=['--no-sandbox', '--disable-dev-shm-usage'])
+                  browser = p.chromium.launch(
+                      args=[
+                          '--no-sandbox',
+                          '--disable-dev-shm-usage'
+                      ]
+                  )
+
                   ctx = browser.new_context(
                       user_agent=UA,
                       viewport={'width': 1280, 'height': 1600},
-                      locale='en-US',
+                      locale='en-US'
                   )
+
                   page = ctx.new_page()
                   url = 'https://ifunny.co/tags/%s' % TAG
+
                   print('opening %s' % url)
-                  page.goto(url, wait_until='domcontentloaded', timeout=90000)
+                  page.goto(
+                      url,
+                      wait_until='domcontentloaded',
+                      timeout=90000
+                  )
                   page.wait_for_timeout(4000)
 
                   for i in range(1, MAX_SCROLLS + 1):
                       added = collect(page, seen, ordered)
-                      print('scroll %d: +%d (total %d)' % (i, added, len(ordered)))
+
+                      print(
+                          'scroll %d: +%d (total %d)' %
+                          (i, added, len(ordered))
+                      )
+
                       if len(ordered) >= MAX_IMAGES:
                           print('reached target')
                           break
+
                       if added == 0:
                           stall += 1
                           if stall >= STALL_LIMIT:
-                              print('no new media for %d scrolls; stopping' % STALL_LIMIT)
+                              print(
+                                  'no new media for %d scrolls; stopping'
+                                  % STALL_LIMIT
+                              )
                               break
                       else:
                           stall = 0
-                      page.evaluate('window.scrollTo(0, document.body.scrollHeight)')
+
+                      page.evaluate(
+                          'window.scrollTo(0, document.body.scrollHeight)'
+                      )
                       page.wait_for_timeout(2000)
 
                   browser.close()
 
               urls = ordered[:MAX_IMAGES]
-              print('\ndownloading %d files from tag "%s"' % (len(urls), TAG))
+
+              print(
+                  '\ndownloading %d files from tag "%s"' %
+                  (len(urls), TAG)
+              )
+
               ok = 0
+
               for i, u in enumerate(urls, 1):
                   ext = u.rsplit('.', 1)[-1].lower()
-                  dest = os.path.join(TEMP_DIR, 'media_%04d.%s' % (i, ext))
+
+                  dest = os.path.join(
+                      TEMP_DIR,
+                      'media_%04d.%s' % (i, ext)
+                  )
+
                   if download(u, dest):
                       ok += 1
+
                   if i % 50 == 0:
-                      print('  %d/%d (%d ok)' % (i, len(urls), ok))
+                      print(
+                          '  %d/%d (%d ok)' %
+                          (i, len(urls), ok)
+                      )
 
               print('downloaded %d/%d' % (ok, len(urls)))
+
               if ok == 0:
                   print('nothing downloaded; no archive written')
                   shutil.rmtree(TEMP_DIR, ignore_errors=True)
                   return 0
 
-              print('writing %s' % OUTPUT_ZIP)
-              with zipfile.ZipFile(OUTPUT_ZIP, 'w', zipfile.ZIP_DEFLATED) as z:
+              print('\nwriting %s' % OUTPUT_ZIP)
+
+              with zipfile.ZipFile(
+                  OUTPUT_ZIP,
+                  'w',
+                  zipfile.ZIP_DEFLATED
+              ) as z:
                   for root, _, files in os.walk(TEMP_DIR):
                       for name in sorted(files):
                           fp = os.path.join(root, name)
-                          z.write(fp, os.path.relpath(fp, TEMP_DIR))
+                          z.write(
+                              fp,
+                              os.path.relpath(fp, TEMP_DIR)
+                          )
 
               shutil.rmtree(TEMP_DIR, ignore_errors=True)
+
               size = os.path.getsize(OUTPUT_ZIP) / 1048576.0
-              print('done: %s (%.1f MB)' % (OUTPUT_ZIP, size))
+
+              print(
+                  'done: %s (%.1f MB)' %
+                  (OUTPUT_ZIP, size)
+              )
+
               return 0
 
           if __name__ == '__main__':
               sys.exit(main())
           PY
+
           python scrape.py
 
       - name: Commit and push archive
         run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "github-actions[bot]@users.noreply.github.com"
 
           if [ -f ifunny_tag_images.zip ]; then
             git add ifunny_tag_images.zip
