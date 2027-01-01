@@ -1,4 +1,4 @@
-name: Download Giphy Tag Images
+name: Download Giphy Tag GIFs
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ on:
         required: false
         default: 'genshin'
       max_images:
-        description: 'Max images to download'
+        description: 'Max GIFs to download'
         required: false
         default: '500'
 
@@ -63,7 +63,7 @@ jobs:
         env:
           TAG_NAME: ${{ github.event.inputs.tag || 'genshin' }}
           MAX_IMAGES: ${{ github.event.inputs.max_images || '500' }}
-          OUTPUT_ZIP: giphy_tag_images.zip
+          OUTPUT_ZIP: giphy_tag_gifs.zip
           TEMP_DIR: temp_images
           MAX_SCROLLS: '200'
         run: |
@@ -75,7 +75,7 @@ jobs:
 
           TAG         = os.environ.get('TAG_NAME', 'genshin')
           MAX_IMAGES  = int(os.environ.get('MAX_IMAGES', '500'))
-          OUTPUT_ZIP  = os.environ.get('OUTPUT_ZIP', 'giphy_tag_images.zip')
+          OUTPUT_ZIP  = os.environ.get('OUTPUT_ZIP', 'giphy_tag_gifs.zip')
           TEMP_DIR    = os.environ.get('TEMP_DIR', 'temp_images')
           MAX_SCROLLS = int(os.environ.get('MAX_SCROLLS', '200'))
           STALL_LIMIT = 6
@@ -110,23 +110,25 @@ jobs:
               m2 = re.search(r'([A-Za-z0-9]+)$', path)
               return m2.group(1) if m2 else path
 
-          def stable_media_urls(gid):
-              """Reliable, ID-based media URLs — no v1 tracking tokens."""
+          def stable_gif_urls(gid):
+              """Reliable ID-based .gif URLs only."""
               return [
-                  ('gif', f'https://media.giphy.com/media/{gid}/giphy.gif'),
-                  ('gif', f'https://i.giphy.com/{gid}.gif'),
-                  ('gif', f'https://media1.giphy.com/media/{gid}/giphy.gif'),
-                  ('gif', f'https://media0.giphy.com/media/{gid}/giphy.gif'),
-                  ('mp4', f'https://media.giphy.com/media/{gid}/giphy.mp4'),
+                  f'https://media.giphy.com/media/{gid}/giphy.gif',
+                  f'https://i.giphy.com/{gid}.gif',
+                  f'https://media0.giphy.com/media/{gid}/giphy.gif',
+                  f'https://media1.giphy.com/media/{gid}/giphy.gif',
+                  f'https://media2.giphy.com/media/{gid}/giphy.gif',
+                  f'https://media3.giphy.com/media/{gid}/giphy.gif',
+                  f'https://media4.giphy.com/media/{gid}/giphy.gif',
               ]
 
-          def page_media_urls(html):
-              """Fallback URLs scraped from the GIF page, ordered gif-first."""
+          def page_gif_urls(html):
+              """Fallback .gif URLs scraped from the GIF page (meta tags + JSON-LD)."""
               cands = []
               for m in re.finditer(r'<meta[^>]*>', html, re.I):
                   tag = m.group(0)
                   if re.search(
-                      r'(?:property|name)\s*=\s*["\'](?:og:image|og:video|twitter:image)["\']',
+                      r'(?:property|name)\s*=\s*["\'](?:og:image|twitter:image)["\']',
                       tag, re.I):
                       cm = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, re.I)
                       if cm:
@@ -143,33 +145,22 @@ jobs:
                   except Exception:
                       pass
               out = []
-              for ext in ('.gif', '.mp4', '.webp'):
-                  for u in cands:
-                      if ext in u.lower() and 'giphy' in u.lower():
-                          out.append((ext.lstrip('.'), u))
               for u in cands:
-                  if 'giphy' in u.lower():
-                      out.append(('gif', u))
+                  ul = u.lower()
+                  if 'giphy' in ul and ('.gif' in ul):
+                      out.append(u)
               return out
 
-          def magic_ok(dest, ext):
-              """Validate that the downloaded bytes are actually a valid file."""
+          def is_valid_gif(dest):
+              """Validate that the downloaded bytes are a real GIF."""
               try:
                   with open(dest, 'rb') as f:
-                      head = f.read(32)
+                      head = f.read(6)
               except Exception:
                   return False
-              if len(head) < 12:
-                  return False
-              if ext == 'gif':
-                  return head[:6] in (b'GIF87a', b'GIF89a')
-              if ext == 'mp4':
-                  return b'ftyp' in head
-              if ext == 'webp':
-                  return head[:4] == b'RIFF' and head[8:12] == b'WEBP'
-              return True
+              return head in (b'GIF87a', b'GIF89a')
 
-          def try_download(session, url, dest, expected_ext, attempts=2):
+          def try_download_gif(session, url, dest, attempts=2):
               headers = {'Referer': 'https://giphy.com/'}
               for n in range(1, attempts + 1):
                   try:
@@ -177,13 +168,13 @@ jobs:
                           if r.status_code != 200:
                               return False
                           ct = (r.headers.get('Content-Type') or '').lower()
-                          # Reject HTML / JSON error pages masquerading as media
-                          if 'html' in ct or 'json' in ct or 'text/' in ct:
+                          # Reject HTML / JSON / video error pages
+                          if 'html' in ct or 'json' in ct or 'text/' in ct or 'video/' in ct:
                               return False
                           with open(dest, 'wb') as f:
                               for chunk in r.iter_content(16384):
                                   f.write(chunk)
-                      if not magic_ok(dest, expected_ext):
+                      if not is_valid_gif(dest):
                           try: os.remove(dest)
                           except OSError: pass
                           return False
@@ -254,34 +245,33 @@ jobs:
               s = requests.Session()
               s.headers.update({
                   'User-Agent': UA,
-                  'Accept': '*/*',
+                  'Accept': 'image/gif,image/*;q=0.8,*/*;q=0.5',
                   'Accept-Language': 'en-US,en;q=0.9',
               })
 
-              ok, failed, attempted_urls = 0, 0, 0
+              ok, failed = 0, 0
               for i, gid in enumerate(ids, 1):
-                  # 1) fetch GIF page
+                  # 1) fetch GIF page (to discover canonical .gif if needed)
                   html = fetch_html(s, page_urls[gid])
 
-                  # 2) build candidate URL list: stable first, then page-derived
-                  candidates = stable_media_urls(gid)
+                  # 2) build candidate .gif URL list: stable first, then page-derived
+                  candidates = list(stable_gif_urls(gid))
                   if html:
-                      candidates.extend(page_media_urls(html))
+                      candidates.extend(page_gif_urls(html))
 
-                  # 3) try each candidate until magic bytes validate
+                  # 3) try each candidate until a real GIF validates
                   saved = False
                   seen_urls = set()
-                  for idx, (ext, media_url) in enumerate(candidates):
+                  for media_url in candidates:
                       if media_url in seen_urls:
                           continue
                       seen_urls.add(media_url)
-                      dest = os.path.join(TEMP_DIR, 'media_%04d_%s.%s' % (i, gid, ext))
-                      attempted_urls += 1
-                      if try_download(s, media_url, dest, ext):
+                      dest = os.path.join(TEMP_DIR, 'media_%04d_%s.gif' % (i, gid))
+                      if try_download_gif(s, media_url, dest):
                           ok += 1
                           saved = True
-                          print('  [%d/%d] %s -> %s (%.0f KB)' % (
-                              i, len(ids), gid, ext,
+                          print('  [%d/%d] %s (%.0f KB)' % (
+                              i, len(ids), gid,
                               os.path.getsize(dest) / 1024.0))
                           break
                   if not saved:
@@ -289,8 +279,8 @@ jobs:
                       print('  [%d/%d] FAILED %s' % (i, len(ids), gid))
                   time.sleep(0.2)
 
-              print('\nsummary: %d saved / %d failed (of %d) — %d media URLs attempted'
-                    % (ok, failed, len(ids), attempted_urls))
+              print('\nsummary: %d saved / %d failed (of %d)'
+                    % (ok, failed, len(ids)))
               if ok == 0:
                   print('nothing downloaded; no archive written')
                   shutil.rmtree(TEMP_DIR, ignore_errors=True)
@@ -318,8 +308,8 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          if [ -f giphy_tag_images.zip ]; then
-            git add giphy_tag_images.zip
+          if [ -f giphy_tag_gifs.zip ]; then
+            git add giphy_tag_gifs.zip
           fi
 
           if git diff --cached --quiet; then
@@ -327,5 +317,5 @@ jobs:
             exit 0
           fi
 
-          git commit -m "chore: update Giphy tag archive $(date -u +'%Y-%m-%d')"
+          git commit -m "chore: update Giphy tag GIF archive $(date -u +'%Y-%m-%d')"
           git push origin "HEAD:${{ github.ref_name }}"
