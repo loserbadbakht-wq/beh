@@ -68,7 +68,7 @@ jobs:
           OUTPUT_ZIP: ifunny_tag_images.zip
           TEMP_DIR: temp_images
           MAX_SCROLLS: '200'
-          CROP_PERCENT: '1'
+          CROP_PERCENT: '2'
         run: |
           cat > scrape.py <<'PY'
           import os, re, sys, time, shutil, zipfile, subprocess
