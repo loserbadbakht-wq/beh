@@ -110,8 +110,19 @@ jobs:
               m2 = re.search(r'([A-Za-z0-9]+)$', path)
               return m2.group(1) if m2 else path
 
-          def extract_media_url(html):
-              candidates = []
+          def stable_media_urls(gid):
+              """Reliable, ID-based media URLs — no v1 tracking tokens."""
+              return [
+                  ('gif', f'https://media.giphy.com/media/{gid}/giphy.gif'),
+                  ('gif', f'https://i.giphy.com/{gid}.gif'),
+                  ('gif', f'https://media1.giphy.com/media/{gid}/giphy.gif'),
+                  ('gif', f'https://media0.giphy.com/media/{gid}/giphy.gif'),
+                  ('mp4', f'https://media.giphy.com/media/{gid}/giphy.mp4'),
+              ]
+
+          def page_media_urls(html):
+              """Fallback URLs scraped from the GIF page, ordered gif-first."""
+              cands = []
               for m in re.finditer(r'<meta[^>]*>', html, re.I):
                   tag = m.group(0)
                   if re.search(
@@ -119,7 +130,7 @@ jobs:
                       tag, re.I):
                       cm = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, re.I)
                       if cm:
-                          candidates.append(cm.group(1))
+                          cands.append(cm.group(1))
               for m in re.finditer(
                   r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>',
                   html, re.S | re.I):
@@ -128,33 +139,61 @@ jobs:
                       items = data if isinstance(data, list) else [data]
                       for it in items:
                           if isinstance(it, dict) and it.get('contentUrl'):
-                              candidates.append(it['contentUrl'])
+                              cands.append(it['contentUrl'])
                   except Exception:
                       pass
+              out = []
               for ext in ('.gif', '.mp4', '.webp'):
-                  for u in candidates:
+                  for u in cands:
                       if ext in u.lower() and 'giphy' in u.lower():
-                          return u
-              for u in candidates:
+                          out.append((ext.lstrip('.'), u))
+              for u in cands:
                   if 'giphy' in u.lower():
-                      return u
-              return None
+                      out.append(('gif', u))
+              return out
 
-          def download(session, url, dest, attempts=3):
+          def magic_ok(dest, ext):
+              """Validate that the downloaded bytes are actually a valid file."""
+              try:
+                  with open(dest, 'rb') as f:
+                      head = f.read(32)
+              except Exception:
+                  return False
+              if len(head) < 12:
+                  return False
+              if ext == 'gif':
+                  return head[:6] in (b'GIF87a', b'GIF89a')
+              if ext == 'mp4':
+                  return b'ftyp' in head
+              if ext == 'webp':
+                  return head[:4] == b'RIFF' and head[8:12] == b'WEBP'
+              return True
+
+          def try_download(session, url, dest, expected_ext, attempts=2):
               headers = {'Referer': 'https://giphy.com/'}
               for n in range(1, attempts + 1):
                   try:
                       with session.get(url, headers=headers, stream=True, timeout=30) as r:
-                          r.raise_for_status()
+                          if r.status_code != 200:
+                              return False
+                          ct = (r.headers.get('Content-Type') or '').lower()
+                          # Reject HTML / JSON error pages masquerading as media
+                          if 'html' in ct or 'json' in ct or 'text/' in ct:
+                              return False
                           with open(dest, 'wb') as f:
                               for chunk in r.iter_content(16384):
                                   f.write(chunk)
+                      if not magic_ok(dest, expected_ext):
+                          try: os.remove(dest)
+                          except OSError: pass
+                          return False
                       return True
                   except Exception as e:
                       if n == attempts:
                           print('    give up: %s' % e)
                           return False
                       time.sleep(2 * n)
+              return False
 
           def fetch_html(session, url):
               try:
@@ -215,30 +254,43 @@ jobs:
               s = requests.Session()
               s.headers.update({
                   'User-Agent': UA,
-                  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                  'Accept': '*/*',
                   'Accept-Language': 'en-US,en;q=0.9',
               })
 
-              ok = 0
+              ok, failed, attempted_urls = 0, 0, 0
               for i, gid in enumerate(ids, 1):
-                  page_url = page_urls[gid]
-                  html = fetch_html(s, page_url)
-                  if not html:
-                      continue
-                  media_url = extract_media_url(html)
-                  if not media_url:
-                      print('  [%d/%d] no media found for %s' % (i, len(ids), gid))
-                      continue
-                  ext_m = re.search(r'\.(gif|mp4|webp)(?:\?|$)', media_url, re.I)
-                  ext = ext_m.group(1).lower() if ext_m else 'gif'
-                  dest = os.path.join(TEMP_DIR, 'media_%04d_%s.%s' % (i, gid, ext))
-                  if download(s, media_url, dest):
-                      ok += 1
-                  if i % 25 == 0:
-                      print('  %d/%d (%d ok)' % (i, len(ids), ok))
-                  time.sleep(0.3)
+                  # 1) fetch GIF page
+                  html = fetch_html(s, page_urls[gid])
 
-              print('downloaded %d/%d' % (ok, len(ids)))
+                  # 2) build candidate URL list: stable first, then page-derived
+                  candidates = stable_media_urls(gid)
+                  if html:
+                      candidates.extend(page_media_urls(html))
+
+                  # 3) try each candidate until magic bytes validate
+                  saved = False
+                  seen_urls = set()
+                  for idx, (ext, media_url) in enumerate(candidates):
+                      if media_url in seen_urls:
+                          continue
+                      seen_urls.add(media_url)
+                      dest = os.path.join(TEMP_DIR, 'media_%04d_%s.%s' % (i, gid, ext))
+                      attempted_urls += 1
+                      if try_download(s, media_url, dest, ext):
+                          ok += 1
+                          saved = True
+                          print('  [%d/%d] %s -> %s (%.0f KB)' % (
+                              i, len(ids), gid, ext,
+                              os.path.getsize(dest) / 1024.0))
+                          break
+                  if not saved:
+                      failed += 1
+                      print('  [%d/%d] FAILED %s' % (i, len(ids), gid))
+                  time.sleep(0.2)
+
+              print('\nsummary: %d saved / %d failed (of %d) — %d media URLs attempted'
+                    % (ok, failed, len(ids), attempted_urls))
               if ok == 0:
                   print('nothing downloaded; no archive written')
                   shutil.rmtree(TEMP_DIR, ignore_errors=True)
