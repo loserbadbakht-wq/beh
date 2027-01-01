@@ -1,0 +1,279 @@
+name: Download Giphy Tag Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Giphy search tag'
+        required: false
+        default: 'genshin'
+      max_images:
+        description: 'Max images to download'
+        required: false
+        default: '500'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: giphy-download
+  cancel-in-progress: false
+
+jobs:
+  download-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-linux-1
+
+      - name: Install dependencies
+        run: |
+          pip install requests playwright
+          playwright install --with-deps chromium
+
+      - name: Ensure Git LFS tracks *.zip
+        run: |
+          git lfs install --local
+          if ! grep -qF '*.zip' .gitattributes 2>/dev/null; then
+            git lfs track "*.zip"
+            git add .gitattributes
+            git -c user.name="github-actions[bot]" \
+                -c user.email="github-actions[bot]@users.noreply.github.com" \
+                commit -m "chore: track *.zip with Git LFS"
+          fi
+
+      - name: Scrape tag and build archive
+        env:
+          TAG_NAME: ${{ github.event.inputs.tag || 'genshin' }}
+          MAX_IMAGES: ${{ github.event.inputs.max_images || '500' }}
+          OUTPUT_ZIP: giphy_tag_images.zip
+          TEMP_DIR: temp_images
+          MAX_SCROLLS: '200'
+        run: |
+          cat > scrape.py <<'PY'
+          import os, re, sys, json, time, shutil, zipfile
+          import requests
+          from urllib.parse import quote
+          from playwright.sync_api import sync_playwright
+
+          TAG         = os.environ.get('TAG_NAME', 'genshin')
+          MAX_IMAGES  = int(os.environ.get('MAX_IMAGES', '500'))
+          OUTPUT_ZIP  = os.environ.get('OUTPUT_ZIP', 'giphy_tag_images.zip')
+          TEMP_DIR    = os.environ.get('TEMP_DIR', 'temp_images')
+          MAX_SCROLLS = int(os.environ.get('MAX_SCROLLS', '200'))
+          STALL_LIMIT = 6
+
+          UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
+
+          COLLECT_JS = """
+          () => {
+            const out = [];
+            const seen = new Set();
+            const add = (href) => {
+              if (!href) return;
+              if (href.includes('/gifs/') || href.includes('/embed/')) {
+                try {
+                  const abs = new URL(href, location.href).href;
+                  if (!seen.has(abs)) { seen.add(abs); out.push(abs); }
+                } catch (e) {}
+              }
+            };
+            for (const a of document.querySelectorAll('a[href]')) add(a.getAttribute('href'));
+            for (const f of document.querySelectorAll('iframe[src]')) add(f.getAttribute('src'));
+            return out;
+          }
+          """
+
+          def extract_gif_id(url):
+              m = re.search(r'giphy\.com/(?:gifs|embed)/([^/?#]+)', url, re.I)
+              if not m:
+                  return None
+              path = m.group(1).rstrip('/')
+              m2 = re.search(r'([A-Za-z0-9]+)$', path)
+              return m2.group(1) if m2 else path
+
+          def extract_media_url(html):
+              candidates = []
+              for m in re.finditer(r'<meta[^>]*>', html, re.I):
+                  tag = m.group(0)
+                  if re.search(
+                      r'(?:property|name)\s*=\s*["\'](?:og:image|og:video|twitter:image)["\']',
+                      tag, re.I):
+                      cm = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, re.I)
+                      if cm:
+                          candidates.append(cm.group(1))
+              for m in re.finditer(
+                  r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>',
+                  html, re.S | re.I):
+                  try:
+                      data = json.loads(m.group(1))
+                      items = data if isinstance(data, list) else [data]
+                      for it in items:
+                          if isinstance(it, dict) and it.get('contentUrl'):
+                              candidates.append(it['contentUrl'])
+                  except Exception:
+                      pass
+              for ext in ('.gif', '.mp4', '.webp'):
+                  for u in candidates:
+                      if ext in u.lower() and 'giphy' in u.lower():
+                          return u
+              for u in candidates:
+                  if 'giphy' in u.lower():
+                      return u
+              return None
+
+          def download(session, url, dest, attempts=3):
+              headers = {'Referer': 'https://giphy.com/'}
+              for n in range(1, attempts + 1):
+                  try:
+                      with session.get(url, headers=headers, stream=True, timeout=30) as r:
+                          r.raise_for_status()
+                          with open(dest, 'wb') as f:
+                              for chunk in r.iter_content(16384):
+                                  f.write(chunk)
+                      return True
+                  except Exception as e:
+                      if n == attempts:
+                          print('    give up: %s' % e)
+                          return False
+                      time.sleep(2 * n)
+
+          def fetch_html(session, url):
+              try:
+                  r = session.get(url, timeout=30)
+                  r.raise_for_status()
+                  return r.text
+              except Exception as e:
+                  print('    page fetch failed (%s): %s' % (url, e))
+                  return None
+
+          def main():
+              os.makedirs(TEMP_DIR, exist_ok=True)
+              seen_ids, page_urls, ordered_ids = set(), {}, []
+              stall = 0
+
+              with sync_playwright() as p:
+                  browser = p.chromium.launch(args=['--no-sandbox', '--disable-dev-shm-usage'])
+                  ctx = browser.new_context(
+                      user_agent=UA,
+                      viewport={'width': 1280, 'height': 1600},
+                      locale='en-US',
+                  )
+                  page = ctx.new_page()
+                  url = 'https://giphy.com/search/%s' % quote(TAG)
+                  print('opening %s' % url)
+                  page.goto(url, wait_until='domcontentloaded', timeout=90000)
+                  page.wait_for_timeout(4000)
+
+                  for i in range(1, MAX_SCROLLS + 1):
+                      added = 0
+                      for link in page.evaluate(COLLECT_JS):
+                          gid = extract_gif_id(link)
+                          if not gid or gid in seen_ids:
+                              continue
+                          seen_ids.add(gid)
+                          page_urls[gid] = link
+                          ordered_ids.append(gid)
+                          added += 1
+                      print('scroll %d: +%d (total %d)' % (i, added, len(ordered_ids)))
+                      if len(ordered_ids) >= MAX_IMAGES:
+                          print('reached target')
+                          break
+                      if added == 0:
+                          stall += 1
+                          if stall >= STALL_LIMIT:
+                              print('no new gifs for %d scrolls; stopping' % STALL_LIMIT)
+                              break
+                      else:
+                          stall = 0
+                      page.evaluate('window.scrollTo(0, document.body.scrollHeight)')
+                      page.wait_for_timeout(2000)
+
+                  browser.close()
+
+              ids = ordered_ids[:MAX_IMAGES]
+              print('\nvisiting %d gif pages from tag "%s"' % (len(ids), TAG))
+
+              s = requests.Session()
+              s.headers.update({
+                  'User-Agent': UA,
+                  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                  'Accept-Language': 'en-US,en;q=0.9',
+              })
+
+              ok = 0
+              for i, gid in enumerate(ids, 1):
+                  page_url = page_urls[gid]
+                  html = fetch_html(s, page_url)
+                  if not html:
+                      continue
+                  media_url = extract_media_url(html)
+                  if not media_url:
+                      print('  [%d/%d] no media found for %s' % (i, len(ids), gid))
+                      continue
+                  ext_m = re.search(r'\.(gif|mp4|webp)(?:\?|$)', media_url, re.I)
+                  ext = ext_m.group(1).lower() if ext_m else 'gif'
+                  dest = os.path.join(TEMP_DIR, 'media_%04d_%s.%s' % (i, gid, ext))
+                  if download(s, media_url, dest):
+                      ok += 1
+                  if i % 25 == 0:
+                      print('  %d/%d (%d ok)' % (i, len(ids), ok))
+                  time.sleep(0.3)
+
+              print('downloaded %d/%d' % (ok, len(ids)))
+              if ok == 0:
+                  print('nothing downloaded; no archive written')
+                  shutil.rmtree(TEMP_DIR, ignore_errors=True)
+                  return 0
+
+              print('writing %s' % OUTPUT_ZIP)
+              with zipfile.ZipFile(OUTPUT_ZIP, 'w', zipfile.ZIP_DEFLATED) as z:
+                  for root, _, files in os.walk(TEMP_DIR):
+                      for name in sorted(files):
+                          fp = os.path.join(root, name)
+                          z.write(fp, os.path.relpath(fp, TEMP_DIR))
+
+              shutil.rmtree(TEMP_DIR, ignore_errors=True)
+              size = os.path.getsize(OUTPUT_ZIP) / 1048576.0
+              print('done: %s (%.1f MB)' % (OUTPUT_ZIP, size))
+              return 0
+
+          if __name__ == '__main__':
+              sys.exit(main())
+          PY
+          python scrape.py
+
+      - name: Commit and push archive
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          if [ -f giphy_tag_images.zip ]; then
+            git add giphy_tag_images.zip
+          fi
+
+          if git diff --cached --quiet; then
+            echo "No archive changes to commit."
+            exit 0
+          fi
+
+          git commit -m "chore: update Giphy tag archive $(date -u +'%Y-%m-%d')"
+          git push origin "HEAD:${{ github.ref_name }}"
